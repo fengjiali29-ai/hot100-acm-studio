@@ -178,12 +178,23 @@ const selectedCaseResult = computed(
 )
 
 const pyStatusLabel = computed(() => {
+  if (language.value === 'cpp') return 'C++17 模板模式'
   if (language.value !== 'python') return 'JS 沙箱就绪'
   if (pyState.value === 'loading') return 'Python 引擎首次加载中...'
   if (pyState.value === 'ready') return 'Python 3 就绪'
   if (pyState.value === 'error') return 'Python 加载失败'
   return 'Python 3 (按需启动)'
 })
+
+function downloadCurrentCpp() {
+  const blob = new Blob([currentCode.value], { type: 'text/x-c++src;charset=utf-8' })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = `${activeProblem.value.number}-${activeProblem.value.id}.cpp`
+  a.click()
+  URL.revokeObjectURL(url)
+}
 
 function toggleTimer() {
   if (timerRunning.value) {
@@ -382,6 +393,15 @@ onBeforeUnmount(() => {
           >
             JavaScript
           </button>
+          <button
+            id="lang-cpp"
+            type="button"
+            class="lang-btn"
+            :class="{ active: language === 'cpp' }"
+            @click="language = 'cpp'"
+          >
+            C++17
+          </button>
         </div>
 
         <span class="py-status mono">{{ pyStatusLabel }}</span>
@@ -575,7 +595,13 @@ onBeforeUnmount(() => {
 
             <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px">
               <h3 class="sec-label" style="margin: 0">
-                参考实现 ({{ language === 'python' ? 'Python 3 ACM' : 'JavaScript ACM' }})
+                参考实现 ({{
+                  language === 'python'
+                    ? 'Python 3 ACM'
+                    : language === 'cpp'
+                      ? 'C++17 ACM'
+                      : 'JavaScript ACM'
+                }})
               </h3>
               <button id="btn-load-ref" type="button" class="btn btn-primary" @click="loadReferenceCode">
                 填入编辑器
@@ -600,7 +626,13 @@ onBeforeUnmount(() => {
         <div class="right-split">
           <div class="pane-head">
             <span class="mono" style="font-size: 12px; color: var(--text-secondary)">
-              {{ language === 'python' ? 'main.py (sys.stdin / print)' : 'main.js (solve / readline)' }}
+              {{
+                language === 'python'
+                  ? 'main.py (sys.stdin / print)'
+                  : language === 'cpp'
+                    ? 'main.cpp (C++17 cin / cout)'
+                    : 'main.js (solve / readline)'
+              }}
             </span>
             <div style="display: flex; align-items: center; gap: 6px">
               <button type="button" class="btn" @click="resetStarterCode">
@@ -608,6 +640,17 @@ onBeforeUnmount(() => {
                 重置
               </button>
               <button
+                v-if="language === 'cpp'"
+                id="btn-download-cpp"
+                type="button"
+                class="btn btn-primary"
+                @click="downloadCurrentCpp"
+              >
+                <Download :size="13" />
+                下载 .cpp
+              </button>
+              <button
+                v-else
                 id="btn-run-judge"
                 type="button"
                 class="btn btn-primary"
@@ -658,7 +701,7 @@ onBeforeUnmount(() => {
               </div>
 
               <button
-                v-if="consoleMode === 'custom'"
+                v-if="consoleMode === 'custom' && language !== 'cpp'"
                 type="button"
                 class="btn"
                 :disabled="isRunning"
@@ -671,7 +714,16 @@ onBeforeUnmount(() => {
 
             <div class="console-body">
               <template v-if="consoleMode === 'judge'">
-                <div v-if="!judgeSummary" style="font-size: 12.5px; color: var(--text-muted)">
+                <div v-if="language === 'cpp'" style="font-size: 12.5px; color: var(--text-secondary)">
+                  <div style="margin-bottom: 6px; font-weight: 600">
+                    C++17 ACM 模式（已提供全套 100 题标准读入模板与语法高亮）
+                  </div>
+                  <div style="color: var(--text-muted); margin-bottom: 8px">
+                    浏览器端不内置 g++ 编译器；点击右上角「下载 .cpp」后可直接在本地终端一键编译运行，或切换 Python 3 / JavaScript 在线实时判题：
+                  </div>
+                  <pre class="pre-box mono">g++ -O2 -std=c++17 {{ activeProblem.number }}-{{ activeProblem.id }}.cpp -o main &amp;&amp; ./main &lt; input.txt</pre>
+                </div>
+                <div v-else-if="!judgeSummary" style="font-size: 12.5px; color: var(--text-muted)">
                   按 <span class="mono">Ctrl+Enter</span> 或点击「运行用例」执行全部 ACM 标准输入输出用例（支持 Python 3 与 JavaScript，死循环自动超时终止）。
                 </div>
                 <template v-else>

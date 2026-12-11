@@ -354,6 +354,15 @@ export async function runCodeInSandbox(
   stdin: string,
   timeoutMs = 2000,
 ): Promise<ExecutionOutcome> {
+  if (language === 'cpp') {
+    return {
+      ok: false,
+      output: '',
+      durationMs: 0,
+      errorMessage:
+        '浏览器端暂不内置 g++ 编译器；请点击右上角「下载 main.cpp」本地执行 g++ -O2 -std=c++17 main.cpp -o main && ./main，或切换 Python 3 / JavaScript 在线实时判题。',
+    }
+  }
   if (language === 'python') {
     return runPythonInSandbox(userCode, stdin, Math.max(timeoutMs, 2500))
   }

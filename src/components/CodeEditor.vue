@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { indentWithTab } from '@codemirror/commands'
+import { cpp } from '@codemirror/lang-cpp'
 import { javascript } from '@codemirror/lang-javascript'
 import { python } from '@codemirror/lang-python'
 import { Compartment, EditorState } from '@codemirror/state'
@@ -46,7 +47,9 @@ const baseTheme = EditorView.theme({
 })
 
 function getLanguageExtension(lang: Language) {
-  return lang === 'python' ? python() : javascript()
+  if (lang === 'python') return python()
+  if (lang === 'cpp') return cpp()
+  return javascript()
 }
 
 function getThemeExtension(isDark: boolean) {

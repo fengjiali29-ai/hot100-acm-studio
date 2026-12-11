@@ -4,7 +4,7 @@ export type MasteryStatus = 'todo' | 'ac' | 'review'
 
 export type Verdict = 'AC' | 'WA' | 'RE' | 'TLE'
 
-export type Language = 'python' | 'javascript'
+export type Language = 'python' | 'javascript' | 'cpp'
 
 export interface AcmTestCase {
   id: string
