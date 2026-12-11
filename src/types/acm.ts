@@ -4,6 +4,8 @@ export type MasteryStatus = 'todo' | 'ac' | 'review'
 
 export type Verdict = 'AC' | 'WA' | 'RE' | 'TLE'
 
+export type Language = 'python' | 'javascript'
+
 export interface AcmTestCase {
   id: string
   label: string
@@ -27,8 +29,8 @@ export interface AcmProblem {
     time: string
     space: string
   }
-  starterCode: string
-  referenceCode: string
+  starterCode: Record<Language, string>
+  referenceCode: Record<Language, string>
   testCases: AcmTestCase[]
 }
 
@@ -44,6 +46,7 @@ export interface CaseJudgeResult {
 }
 
 export interface JudgeRunSummary {
+  language: Language
   overall: Verdict
   passed: number
   total: number
@@ -53,7 +56,7 @@ export interface JudgeRunSummary {
 
 export interface ProblemProgress {
   status: MasteryStatus
-  code: string
+  codeByLang: Partial<Record<Language, string>>
   notes: string
   lastVerdict?: Verdict
   updatedAt: number

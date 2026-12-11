@@ -2,9 +2,11 @@
 import {
   CheckCircle2,
   Clock,
-  Code2,
+  Copy,
   Download,
   Moon,
+  PanelLeftClose,
+  PanelLeftOpen,
   Play,
   RotateCcw,
   Sun,
@@ -12,37 +14,52 @@ import {
   Upload,
 } from 'lucide-vue-next'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import CodeEditor from './components/CodeEditor.vue'
 import { ACM_PROBLEMS } from './data/problems'
 import type {
   AcmProblem,
   JudgeRunSummary,
+  Language,
   MasteryStatus,
   ProblemProgress,
 } from './types/acm'
-import { judgeAllCases, runCodeInSandbox } from './utils/judge'
+import {
+  judgeAllCases,
+  runCodeInSandbox,
+  subscribePyodideState,
+  type PyodideEngineState,
+} from './utils/judge'
 
-const STORAGE_KEY = 'hot100-acm-studio-progress-v1'
+const STORAGE_KEY = 'hot100-acm-studio-progress-v2'
 
 const darkTheme = ref(false)
+const drawerOpen = ref(true)
+const language = ref<Language>('python')
+const pyState = ref<PyodideEngineState>('idle')
+
 const searchQuery = ref('')
 const selectedCategory = ref('全部')
+const selectedDifficulty = ref<'all' | 'Easy' | 'Medium' | 'Hard'>('all')
 const selectedStatus = ref<'all' | MasteryStatus>('all')
+
 const activeProblemId = ref<string>(ACM_PROBLEMS[0]!.id)
 const leftTab = ref<'statement' | 'solution' | 'notes'>('statement')
 const consoleMode = ref<'judge' | 'custom'>('judge')
+const selectedCaseIdx = ref(0)
 
 const isRunning = ref(false)
 const judgeSummary = ref<JudgeRunSummary | null>(null)
 const customStdin = ref('')
 const customStdout = ref('')
 const customMeta = ref('')
+const copiedTip = ref('')
 
 // Study Timer
 const elapsedSeconds = ref(0)
 const timerRunning = ref(false)
 let timerHandle: ReturnType<typeof setInterval> | null = null
+let unsubPy: (() => void) | null = null
 
-// Persisted progress map
 const progressMap = ref<Record<string, ProblemProgress>>({})
 const importInputRef = ref<HTMLInputElement | null>(null)
 
@@ -61,7 +78,7 @@ function saveProgress() {
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(progressMap.value))
   } catch {
-    // Ignore storage quota errors
+    // ignore quota errors
   }
 }
 
@@ -79,19 +96,25 @@ function getProgress(problem: AcmProblem): ProblemProgress {
   if (existing) return existing
   return {
     status: 'todo',
-    code: problem.starterCode,
+    codeByLang: {},
     notes: '',
     updatedAt: Date.now(),
   }
 }
 
 const currentCode = computed({
-  get: () => getProgress(activeProblem.value).code,
+  get: () => {
+    const prog = getProgress(activeProblem.value)
+    return prog.codeByLang[language.value] ?? activeProblem.value.starterCode[language.value]
+  },
   set: (val: string) => {
     const cur = getProgress(activeProblem.value)
     progressMap.value[activeProblem.value.id] = {
       ...cur,
-      code: val,
+      codeByLang: {
+        ...cur.codeByLang,
+        [language.value]: val,
+      },
       updatedAt: Date.now(),
     }
     saveProgress()
@@ -128,11 +151,15 @@ const filteredProblems = computed(() => {
   const q = searchQuery.value.trim().toLowerCase()
   return ACM_PROBLEMS.filter((p) => {
     const matchCategory = selectedCategory.value === '全部' || p.category === selectedCategory.value
+    const matchDiff = selectedDifficulty.value === 'all' || p.difficulty === selectedDifficulty.value
     const status = getProgress(p).status
     const matchStatus = selectedStatus.value === 'all' || status === selectedStatus.value
     const matchSearch =
-      !q || p.title.toLowerCase().includes(q) || String(p.number).includes(q) || p.category.includes(q)
-    return matchCategory && matchStatus && matchSearch
+      !q ||
+      p.title.toLowerCase().includes(q) ||
+      String(p.number).includes(q) ||
+      p.category.includes(q)
+    return matchCategory && matchDiff && matchStatus && matchSearch
   })
 })
 
@@ -140,14 +167,22 @@ const acCount = computed(
   () => ACM_PROBLEMS.filter((p) => getProgress(p).status === 'ac').length,
 )
 
-const progressPercent = computed(() =>
-  Math.round((acCount.value / Math.max(1, ACM_PROBLEMS.length)) * 100),
-)
-
 const formattedTimer = computed(() => {
   const m = String(Math.floor(elapsedSeconds.value / 60)).padStart(2, '0')
   const s = String(elapsedSeconds.value % 60).padStart(2, '0')
   return `${m}:${s}`
+})
+
+const selectedCaseResult = computed(
+  () => judgeSummary.value?.results[selectedCaseIdx.value] ?? null,
+)
+
+const pyStatusLabel = computed(() => {
+  if (language.value !== 'python') return 'JS 沙箱就绪'
+  if (pyState.value === 'loading') return 'Python 引擎首次加载中...'
+  if (pyState.value === 'ready') return 'Python 3 就绪'
+  if (pyState.value === 'error') return 'Python 加载失败'
+  return 'Python 3 (按需启动)'
 })
 
 function toggleTimer() {
@@ -170,29 +205,47 @@ function resetTimer() {
 function selectProblem(problem: AcmProblem) {
   activeProblemId.value = problem.id
   judgeSummary.value = null
+  selectedCaseIdx.value = 0
   customStdin.value = problem.testCases[0]?.input ?? ''
   customStdout.value = ''
   customMeta.value = ''
 }
 
 function resetStarterCode() {
-  currentCode.value = activeProblem.value.starterCode
+  currentCode.value = activeProblem.value.starterCode[language.value]
 }
 
 function loadReferenceCode() {
-  currentCode.value = activeProblem.value.referenceCode
+  currentCode.value = activeProblem.value.referenceCode[language.value]
+}
+
+async function copySample(text: string, tag: string) {
+  try {
+    await navigator.clipboard.writeText(text)
+    copiedTip.value = tag
+    setTimeout(() => {
+      if (copiedTip.value === tag) copiedTip.value = ''
+    }, 1200)
+  } catch {
+    // ignore clipboard restrictions
+  }
 }
 
 async function runAllTests() {
+  if (isRunning.value) return
   isRunning.value = true
   consoleMode.value = 'judge'
   try {
     const summary = await judgeAllCases(
+      language.value,
       currentCode.value,
       activeProblem.value.testCases,
       activeProblem.value.timeLimitMs,
     )
     judgeSummary.value = summary
+    const firstFailed = summary.results.findIndex((r) => r.verdict !== 'AC')
+    selectedCaseIdx.value = firstFailed >= 0 ? firstFailed : 0
+
     const cur = getProgress(activeProblem.value)
     progressMap.value[activeProblem.value.id] = {
       ...cur,
@@ -207,37 +260,25 @@ async function runAllTests() {
 }
 
 async function runCustomInput() {
+  if (isRunning.value) return
   isRunning.value = true
   consoleMode.value = 'custom'
   try {
     const res = await runCodeInSandbox(
+      language.value,
       currentCode.value,
       customStdin.value,
       activeProblem.value.timeLimitMs,
     )
     if (res.ok) {
       customStdout.value = res.output
-      customMeta.value = `运行成功 · ${res.durationMs} ms`
+      customMeta.value = `OK · ${res.durationMs} ms`
     } else {
       customStdout.value = res.errorMessage ?? '运行失败'
-      customMeta.value = res.timedOut ? `TLE 超时 (${res.durationMs} ms)` : 'RE 运行时错误'
+      customMeta.value = res.timedOut ? `TLE (${res.durationMs} ms)` : 'RE 错误'
     }
   } finally {
     isRunning.value = false
-  }
-}
-
-function handleEditorKeydown(event: KeyboardEvent) {
-  if (event.key === 'Tab') {
-    event.preventDefault()
-    const target = event.target as HTMLTextAreaElement
-    const start = target.selectionStart
-    const end = target.selectionEnd
-    const value = currentCode.value
-    currentCode.value = value.slice(0, start) + '  ' + value.slice(end)
-    requestAnimationFrame(() => {
-      target.selectionStart = target.selectionEnd = start + 2
-    })
   }
 }
 
@@ -262,7 +303,7 @@ async function importBackup(event: Event) {
     progressMap.value = { ...progressMap.value, ...parsed }
     saveProgress()
   } catch {
-    // Ignore malformed JSON
+    // ignore malformed json
   }
   input.value = ''
 }
@@ -276,49 +317,93 @@ watch(activeProblem, (p) => {
   customStdin.value = p.testCases[0]?.input ?? ''
 })
 
+watch(language, () => {
+  judgeSummary.value = null
+})
+
 onMounted(() => {
   loadProgress()
   document.documentElement.setAttribute('data-theme', 'light')
   customStdin.value = activeProblem.value.testCases[0]?.input ?? ''
+  unsubPy = subscribePyodideState((st) => {
+    pyState.value = st
+  })
 })
 
 onBeforeUnmount(() => {
   if (timerHandle) clearInterval(timerHandle)
+  unsubPy?.()
 })
 </script>
 
 <template>
-  <div class="app-shell">
+  <div class="ide-shell">
     <header class="topbar">
-      <div class="brand">
-        <div class="brand-mark" aria-hidden="true">
-          <Terminal :size="17" />
-        </div>
-        <div>
+      <div class="topbar-left">
+        <button
+          type="button"
+          class="btn btn-icon"
+          :title="drawerOpen ? '收起题库侧边栏' : '展开题库侧边栏'"
+          @click="drawerOpen = !drawerOpen"
+        >
+          <PanelLeftClose v-if="drawerOpen" :size="15" />
+          <PanelLeftOpen v-else :size="15" />
+        </button>
+
+        <div class="brand">
+          <div class="brand-mark" aria-hidden="true">
+            <Terminal :size="15" />
+          </div>
           <h1 class="brand-title">Hot100 ACM Studio</h1>
-          <p class="brand-sub">校招高频题标准输入输出 (ACM 模式) · Web Worker 沙箱判题与本地进度台</p>
         </div>
+
+        <span class="progress-chip mono" data-testid="ac-progress">
+          AC {{ acCount }} / {{ ACM_PROBLEMS.length }}
+        </span>
       </div>
 
       <div class="topbar-right">
-        <div class="timer-pill mono">
-          <Clock :size="14" />
-          <span>{{ formattedTimer }}</span>
-          <button type="button" class="btn" style="height: 24px; padding: 0 7px" @click="toggleTimer">
-            {{ timerRunning ? '暂停' : '计时' }}
+        <div class="lang-switch" role="group" aria-label="编程语言切换">
+          <button
+            id="lang-python"
+            type="button"
+            class="lang-btn"
+            :class="{ active: language === 'python' }"
+            @click="language = 'python'"
+          >
+            Python 3
           </button>
-          <button type="button" class="btn" style="height: 24px; padding: 0 7px" @click="resetTimer">
-            归零
+          <button
+            id="lang-javascript"
+            type="button"
+            class="lang-btn"
+            :class="{ active: language === 'javascript' }"
+            @click="language = 'javascript'"
+          >
+            JavaScript
           </button>
         </div>
 
-        <button type="button" class="btn" @click="exportBackup">
-          <Download :size="14" />
-          导出进度
+        <span class="py-status mono">{{ pyStatusLabel }}</span>
+
+        <div class="timer-group mono">
+          <Clock :size="13" />
+          <span>{{ formattedTimer }}</span>
+          <button type="button" class="btn" style="height: 22px; padding: 0 6px" @click="toggleTimer">
+            {{ timerRunning ? '停' : '计' }}
+          </button>
+          <button type="button" class="btn" style="height: 22px; padding: 0 6px" @click="resetTimer">
+            0
+          </button>
+        </div>
+
+        <button type="button" class="btn" title="导出本地刷题进度" @click="exportBackup">
+          <Download :size="13" />
+          导出
         </button>
-        <button type="button" class="btn" @click="importInputRef?.click()">
-          <Upload :size="14" />
-          导入备份
+        <button type="button" class="btn" title="导入 JSON 进度备份" @click="importInputRef?.click()">
+          <Upload :size="13" />
+          导入
         </button>
         <input
           ref="importInputRef"
@@ -328,74 +413,69 @@ onBeforeUnmount(() => {
           @change="importBackup"
         />
 
-        <button type="button" class="btn" @click="toggleTheme">
+        <button type="button" class="btn btn-icon" :title="darkTheme ? '切换亮色' : '切换暗色'" @click="toggleTheme">
           <Sun v-if="darkTheme" :size="14" />
           <Moon v-else :size="14" />
-          {{ darkTheme ? '亮色' : '暗色' }}
         </button>
       </div>
     </header>
 
-    <div class="studio-grid">
-      <!-- Left: Problem Bank -->
-      <aside class="pane" aria-label="题目列表">
-        <div class="progress-box">
-          <div class="progress-row">
-            <span>ACM 通关进度</span>
-            <span class="mono">{{ acCount }} / {{ ACM_PROBLEMS.length }} ({{ progressPercent }}%)</span>
-          </div>
-          <div class="progress-track">
-            <div class="progress-fill" :style="{ width: `${progressPercent}%` }" />
-          </div>
-        </div>
-
-        <div class="filter-stack">
+    <div class="ide-body" :class="{ 'drawer-collapsed': !drawerOpen }">
+      <!-- Left Drawer: 67 Problems -->
+      <aside v-if="drawerOpen" class="pane" aria-label="题库列表">
+        <div class="filter-bar">
           <input
             v-model="searchQuery"
             type="text"
             class="text-input"
-            placeholder="搜索题号、标题或标签..."
+            placeholder="搜索题号 / 标题 / 分类..."
           />
           <div class="filter-row">
             <select v-model="selectedCategory" class="select-input">
               <option v-for="cat in categories" :key="cat" :value="cat">{{ cat }}</option>
             </select>
-            <select v-model="selectedStatus" class="select-input">
-              <option value="all">全部状态</option>
-              <option value="todo">未完成</option>
-              <option value="ac">已 AC</option>
-              <option value="review">需二刷</option>
+            <select v-model="selectedDifficulty" class="select-input">
+              <option value="all">全部难度</option>
+              <option value="Easy">Easy</option>
+              <option value="Medium">Medium</option>
+              <option value="Hard">Hard</option>
             </select>
           </div>
+          <select v-model="selectedStatus" class="select-input">
+            <option value="all">全部状态 ({{ filteredProblems.length }})</option>
+            <option value="todo">未完成</option>
+            <option value="ac">已 AC</option>
+            <option value="review">需二刷</option>
+          </select>
         </div>
 
         <div class="problem-list">
           <button
-            v-for="p in filteredProblems"
-            :key="p.id"
+            v-for="item in filteredProblems"
+            :key="item.id"
             type="button"
             class="problem-item"
-            :class="{ active: p.id === activeProblem.id }"
-            @click="selectProblem(p)"
+            :class="{ active: item.id === activeProblem.id }"
+            @click="selectProblem(item)"
           >
-            <div class="problem-item-top">
-              <span>#{{ p.number }} {{ p.title }}</span>
+            <div class="problem-top">
+              <span>#{{ item.number }} {{ item.title }}</span>
               <CheckCircle2
-                v-if="getProgress(p).status === 'ac'"
-                :size="15"
+                v-if="getProgress(item).status === 'ac'"
+                :size="14"
                 style="color: var(--ac); flex-shrink: 0"
               />
             </div>
-            <div class="problem-item-meta">
-              <span>{{ p.category }}</span>
-              <span class="badge" :class="`badge-${p.difficulty}`">{{ p.difficulty }}</span>
+            <div class="problem-sub">
+              <span>{{ item.category }}</span>
+              <span class="badge" :class="`badge-${item.difficulty}`">{{ item.difficulty }}</span>
             </div>
           </button>
         </div>
       </aside>
 
-      <!-- Middle: Statement, Reference & Notes -->
-      <section class="pane" aria-label="题目详情">
+      <!-- Middle Pane: Problem Statement / Reference / Notes -->
+      <section class="pane" aria-label="题目说明">
         <div class="pane-head">
           <div class="tabs">
             <button
@@ -407,6 +487,7 @@ onBeforeUnmount(() => {
               题目描述
             </button>
             <button
+              id="tab-solution"
               type="button"
               class="tab-btn"
               :class="{ active: leftTab === 'solution' }"
@@ -420,195 +501,235 @@ onBeforeUnmount(() => {
               :class="{ active: leftTab === 'notes' }"
               @click="leftTab = 'notes'"
             >
-              我的笔记
+              笔记
             </button>
           </div>
 
-          <select v-model="currentStatus" class="select-input" style="width: 100px; height: 28px">
+          <select v-model="currentStatus" class="select-input" style="width: 92px; height: 26px">
             <option value="todo">未完成</option>
             <option value="ac">已 AC</option>
             <option value="review">需二刷</option>
           </select>
         </div>
 
-        <div class="pane-body">
+        <div class="pane-scroll">
           <template v-if="leftTab === 'statement'">
             <h2 class="statement-title">#{{ activeProblem.number }} {{ activeProblem.title }}</h2>
-            <div class="meta-chips">
+            <div class="meta-row">
               <span class="badge" :class="`badge-${activeProblem.difficulty}`">
                 {{ activeProblem.difficulty }}
               </span>
-              <span>分类：{{ activeProblem.category }}</span>
-              <span class="mono">限时：{{ activeProblem.timeLimitMs }} ms</span>
+              <span>{{ activeProblem.category }}</span>
+              <span class="mono">限时 {{ activeProblem.timeLimitMs }} ms</span>
             </div>
 
-            <p class="statement-text">{{ activeProblem.description }}</p>
+            <p class="stmt-p">{{ activeProblem.description }}</p>
 
-            <h3 class="section-label">标准输入格式 (stdin)</h3>
-            <p class="statement-text">{{ activeProblem.inputFormat }}</p>
+            <h3 class="sec-label">输入格式 (stdin)</h3>
+            <p class="stmt-p">{{ activeProblem.inputFormat }}</p>
 
-            <h3 class="section-label">标准输出格式 (stdout)</h3>
-            <p class="statement-text">{{ activeProblem.outputFormat }}</p>
+            <h3 class="sec-label">输出格式 (stdout)</h3>
+            <p class="stmt-p">{{ activeProblem.outputFormat }}</p>
 
-            <h3 class="section-label">数据范围</h3>
-            <ul style="margin: 0; padding-left: 18px; font-size: 13px">
+            <h3 class="sec-label">数据范围</h3>
+            <ul style="margin: 0; padding-left: 18px; font-size: 12.5px">
               <li v-for="c in activeProblem.constraints" :key="c" class="mono">{{ c }}</li>
             </ul>
 
-            <h3 class="section-label">示例测试用例</h3>
-            <div v-for="tc in activeProblem.testCases.slice(0, 2)" :key="tc.id" class="sample-box">
-              <div style="font-weight: 600; margin-bottom: 4px">{{ tc.label }}</div>
+            <h3 class="sec-label">ACM 示例</h3>
+            <div v-for="tc in activeProblem.testCases.slice(0, 2)" :key="tc.id" class="sample-card">
+              <div class="sample-head">
+                <span>{{ tc.label }}</span>
+                <button
+                  type="button"
+                  class="btn"
+                  style="height: 22px; padding: 0 7px; font-size: 11px"
+                  @click="copySample(tc.input, tc.id)"
+                >
+                  <Copy :size="11" />
+                  {{ copiedTip === tc.id ? '已复制' : '复制输入' }}
+                </button>
+              </div>
               <div class="sample-grid">
                 <div>
-                  <div style="color: var(--text-muted)">输入</div>
-                  <pre class="sample-pre mono">{{ tc.input || '(空)' }}</pre>
+                  <div style="color: var(--text-muted)">stdin</div>
+                  <pre class="pre-box mono">{{ tc.input || '(空)' }}</pre>
                 </div>
                 <div>
-                  <div style="color: var(--text-muted)">期望输出</div>
-                  <pre class="sample-pre mono">{{ tc.expectedOutput }}</pre>
+                  <div style="color: var(--text-muted)">stdout</div>
+                  <pre class="pre-box mono">{{ tc.expectedOutput }}</pre>
                 </div>
               </div>
             </div>
           </template>
 
           <template v-else-if="leftTab === 'solution'">
-            <h3 class="section-label" style="margin-top: 0">面试高频解题思路</h3>
-            <ul style="margin: 0 0 12px; padding-left: 18px; font-size: 13.5px">
-              <li v-for="hint in activeProblem.hints" :key="hint">{{ hint }}</li>
+            <h3 class="sec-label" style="margin-top: 0">核心解题思路</h3>
+            <ul style="margin: 0 0 10px; padding-left: 18px; font-size: 13px">
+              <li v-for="h in activeProblem.hints" :key="h">{{ h }}</li>
             </ul>
-            <div class="meta-chips mono">
+            <div class="meta-row mono">
               <span>时间复杂度：{{ activeProblem.complexity.time }}</span>
               <span>空间复杂度：{{ activeProblem.complexity.space }}</span>
             </div>
 
-            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px">
-              <h3 class="section-label" style="margin: 0">参考实现 (JavaScript ACM)</h3>
-              <button type="button" class="btn" @click="loadReferenceCode">填入编辑器</button>
+            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px">
+              <h3 class="sec-label" style="margin: 0">
+                参考实现 ({{ language === 'python' ? 'Python 3 ACM' : 'JavaScript ACM' }})
+              </h3>
+              <button id="btn-load-ref" type="button" class="btn btn-primary" @click="loadReferenceCode">
+                填入编辑器
+              </button>
             </div>
-            <pre class="sample-pre mono" style="padding: 12px; overflow-x: auto">{{ activeProblem.referenceCode }}</pre>
+            <pre class="pre-box mono" style="padding: 10px">{{ activeProblem.referenceCode[language] }}</pre>
           </template>
 
           <template v-else>
-            <h3 class="section-label" style="margin-top: 0">个人复盘笔记（自动保存至浏览器本地）</h3>
+            <h3 class="sec-label" style="margin-top: 0">个人复盘笔记（自动存入浏览器本地）</h3>
             <textarea
               v-model="currentNotes"
               class="notes-area"
-              placeholder="记录这道题的易错边界、ACM 读入坑点或二刷思路..."
+              placeholder="记录这道题的边界条件、ACM 读入坑点、优化思路..."
             />
           </template>
         </div>
       </section>
 
-      <!-- Right: Code Editor + ACM Sandbox Judge -->
-      <section class="pane" aria-label="代码编辑器与判题台">
-        <div class="pane-head">
-          <div style="display: flex; align-items: center; gap: 8px">
-            <Code2 :size="15" style="color: var(--accent)" />
-            <span class="pane-title">ACM 代码编辑 (JavaScript / Node 风格 solve(input))</span>
-          </div>
-          <div style="display: flex; gap: 6px">
-            <button type="button" class="btn" @click="resetStarterCode">
-              <RotateCcw :size="13" />
-              重置模板
-            </button>
-            <button type="button" class="btn btn-primary" :disabled="isRunning" @click="runAllTests">
-              <Play :size="13" />
-              {{ isRunning ? '判题中...' : '运行全部 ACM 用例' }}
-            </button>
-          </div>
-        </div>
-
-        <textarea
-          v-model="currentCode"
-          class="code-editor mono"
-          spellcheck="false"
-          @keydown="handleEditorKeydown"
-        />
-
-        <div class="judge-console">
-          <div style="display: flex; justify-content: space-between; align-items: center">
-            <div class="tabs">
-              <button
-                type="button"
-                class="tab-btn"
-                :class="{ active: consoleMode === 'judge' }"
-                @click="consoleMode = 'judge'"
-              >
-                判题结果
+      <!-- Right Pane: CodeMirror 6 Editor + Fixed Bottom Console -->
+      <section class="pane" aria-label="代码编辑与判题控制台">
+        <div class="right-split">
+          <div class="pane-head">
+            <span class="mono" style="font-size: 12px; color: var(--text-secondary)">
+              {{ language === 'python' ? 'main.py (sys.stdin / print)' : 'main.js (solve / readline)' }}
+            </span>
+            <div style="display: flex; align-items: center; gap: 6px">
+              <button type="button" class="btn" @click="resetStarterCode">
+                <RotateCcw :size="13" />
+                重置
               </button>
               <button
+                id="btn-run-judge"
                 type="button"
-                class="tab-btn"
-                :class="{ active: consoleMode === 'custom' }"
-                @click="consoleMode = 'custom'"
+                class="btn btn-primary"
+                :disabled="isRunning"
+                @click="runAllTests"
               >
-                自定义 Stdin 调试
+                <Play :size="13" />
+                {{ isRunning ? '运行中...' : '运行用例 (Ctrl+Enter)' }}
+              </button>
+            </div>
+          </div>
+
+          <div class="editor-wrap">
+            <CodeEditor
+              v-model="currentCode"
+              :language="language"
+              :dark-theme="darkTheme"
+              @run="runAllTests"
+            />
+          </div>
+
+          <div class="console-wrap">
+            <div class="console-head">
+              <div class="tabs">
+                <button
+                  type="button"
+                  class="tab-btn"
+                  :class="{ active: consoleMode === 'judge' }"
+                  @click="consoleMode = 'judge'"
+                >
+                  判题结果
+                </button>
+                <button
+                  type="button"
+                  class="tab-btn"
+                  :class="{ active: consoleMode === 'custom' }"
+                  @click="consoleMode = 'custom'"
+                >
+                  自定义 Stdin 自测
+                </button>
+              </div>
+
+              <div v-if="consoleMode === 'judge' && judgeSummary" class="mono" style="font-size: 12px" data-testid="judge-summary">
+                <span class="badge" :class="`verdict-${judgeSummary.overall}`" style="margin-right: 6px">
+                  {{ judgeSummary.overall }}
+                </span>
+                {{ judgeSummary.passed }}/{{ judgeSummary.total }} · {{ judgeSummary.totalMs }} ms
+              </div>
+
+              <button
+                v-if="consoleMode === 'custom'"
+                type="button"
+                class="btn"
+                :disabled="isRunning"
+                @click="runCustomInput"
+              >
+                <Play :size="12" />
+                执行自测
               </button>
             </div>
 
-            <div v-if="consoleMode === 'judge' && judgeSummary" class="mono" style="font-size: 12px">
-              <span class="badge" :class="`verdict-${judgeSummary.overall}`" style="margin-right: 8px">
-                {{ judgeSummary.overall }}
-              </span>
-              通过 {{ judgeSummary.passed }}/{{ judgeSummary.total }} · {{ judgeSummary.totalMs }} ms
-            </div>
+            <div class="console-body">
+              <template v-if="consoleMode === 'judge'">
+                <div v-if="!judgeSummary" style="font-size: 12.5px; color: var(--text-muted)">
+                  按 <span class="mono">Ctrl+Enter</span> 或点击「运行用例」执行全部 ACM 标准输入输出用例（支持 Python 3 与 JavaScript，死循环自动超时终止）。
+                </div>
+                <template v-else>
+                  <div class="case-pills">
+                    <button
+                      v-for="(res, idx) in judgeSummary.results"
+                      :key="res.caseId"
+                      type="button"
+                      class="case-pill mono"
+                      :class="{ active: selectedCaseIdx === idx }"
+                      @click="selectedCaseIdx = idx"
+                    >
+                      <span class="badge" :class="`verdict-${res.verdict}`">{{ res.verdict }}</span>
+                      <span>{{ res.label }}</span>
+                      <span style="color: var(--text-muted)">{{ res.durationMs }}ms</span>
+                    </button>
+                  </div>
 
-            <button
-              v-if="consoleMode === 'custom'"
-              type="button"
-              class="btn"
-              :disabled="isRunning"
-              @click="runCustomInput"
-            >
-              <Play :size="12" />
-              执行自测
-            </button>
+                  <div v-if="selectedCaseResult" style="font-size: 12px">
+                    <div v-if="selectedCaseResult.errorMessage" class="pre-box mono" style="color: var(--wa)">
+                      {{ selectedCaseResult.errorMessage }}
+                    </div>
+                    <div v-else class="sample-grid">
+                      <div>
+                        <div style="color: var(--text-muted)">输入 (stdin)</div>
+                        <pre class="pre-box mono">{{ selectedCaseResult.input || '(空)' }}</pre>
+                      </div>
+                      <div>
+                        <div style="color: var(--text-muted)">
+                          实际输出 vs 期望输出
+                        </div>
+                        <pre
+                          class="pre-box mono"
+                          :style="{ color: selectedCaseResult.verdict === 'AC' ? 'var(--ac)' : 'var(--wa)' }"
+                        >实际: {{ selectedCaseResult.actualOutput || '(空)' }}
+期望: {{ selectedCaseResult.expectedOutput }}</pre>
+                      </div>
+                    </div>
+                  </div>
+                </template>
+              </template>
+
+              <template v-else>
+                <div class="io-grid">
+                  <div>
+                    <div style="font-size: 11.5px; color: var(--text-muted); margin-bottom: 4px">自定义 stdin</div>
+                    <textarea v-model="customStdin" class="io-area mono" />
+                  </div>
+                  <div>
+                    <div style="font-size: 11.5px; color: var(--text-muted); margin-bottom: 4px">
+                      stdout <span v-if="customMeta" class="mono">· {{ customMeta }}</span>
+                    </div>
+                    <textarea :value="customStdout" readonly class="io-area mono" />
+                  </div>
+                </div>
+              </template>
+            </div>
           </div>
-
-          <template v-if="consoleMode === 'judge'">
-            <div v-if="!judgeSummary" style="font-size: 12.5px; color: var(--text-muted); padding: 6px 2px">
-              点击右上角「运行全部 ACM 用例」，将在独立 Web Worker 沙箱中执行标准输入输出校验（带 TLE 死循环超时终止）。
-            </div>
-            <div v-else style="display: flex; flex-direction: column; gap: 8px">
-              <div v-for="res in judgeSummary.results" :key="res.caseId" class="case-card">
-                <div class="case-card-head">
-                  <span style="font-weight: 600">{{ res.label }}</span>
-                  <div class="mono" style="display: flex; align-items: center; gap: 8px">
-                    <span style="color: var(--text-muted)">{{ res.durationMs }} ms</span>
-                    <span class="badge" :class="`verdict-${res.verdict}`">{{ res.verdict }}</span>
-                  </div>
-                </div>
-                <div v-if="res.errorMessage" style="margin-top: 6px; color: var(--wa)" class="mono">
-                  {{ res.errorMessage }}
-                </div>
-                <div v-else-if="res.verdict === 'WA'" class="diff-grid">
-                  <div>
-                    <div style="color: var(--text-muted)">期望输出</div>
-                    <pre class="sample-pre mono">{{ res.expectedOutput }}</pre>
-                  </div>
-                  <div>
-                    <div style="color: var(--wa)">实际输出</div>
-                    <pre class="sample-pre mono">{{ res.actualOutput || '(空)' }}</pre>
-                  </div>
-                </div>
-              </div>
-            </div>
-          </template>
-
-          <template v-else>
-            <div class="custom-io-grid">
-              <div>
-                <div style="font-size: 11.5px; color: var(--text-muted); margin-bottom: 4px">自定义标准输入 (stdin)</div>
-                <textarea v-model="customStdin" class="io-textarea mono" />
-              </div>
-              <div>
-                <div style="font-size: 11.5px; color: var(--text-muted); margin-bottom: 4px">
-                  标准输出 (stdout) <span v-if="customMeta" class="mono">· {{ customMeta }}</span>
-                </div>
-                <textarea :value="customStdout" readonly class="io-textarea mono" />
-              </div>
-            </div>
-          </template>
         </div>
       </section>
     </div>
